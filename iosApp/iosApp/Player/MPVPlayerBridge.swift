@@ -307,7 +307,15 @@ final class MPVPlayerViewController: UIViewController {
     private var appliedSubPos: Int?
     private var pictureInPictureController: PlayerPictureInPictureController?
     var systemControlHandler: PlayerSystemControlHandler?
-    var keepsPlaybackInBackground: Bool { pictureInPictureController?.keepsPlaybackAlive == true }
+    var keepsPlaybackInBackground: Bool {
+        pictureInPictureController?.keepsPlaybackAlive == true || backgroundedWithExternalDisplay
+    }
+    /// External display window currently hosting `metalLayer`; nil while the video renders inline.
+    private weak var externalDisplayHost: ExternalDisplayViewController?
+    private var externalDisplayPlaceholder: UILabel?
+    /// Set when the app entered the background while an external display was connected:
+    /// audio keeps playing, video output is suspended (iOS forbids GPU work in the background).
+    private var backgroundedWithExternalDisplay = false
     private var lastAppliedDrawableSize: CGSize = .zero
     private var externallyManagedViewSize: CGSize?
     private var pendingSurfaceLayoutWorkItems: [DispatchWorkItem] = []
@@ -398,6 +406,66 @@ final class MPVPlayerViewController: UIViewController {
         activateAudioSessionForPlayback()
         setupNotifications()
         refreshImmersiveSystemUI()
+        // Moves the video to an already-connected monitor; later connects/disconnects call back here.
+        ExternalDisplayCoordinator.shared.register(self)
+    }
+
+    // MARK: - External display
+
+    /// Re-parents the one MPV video layer between the inline player view and the external
+    /// display window. mpv keeps rendering into the same CAMetalLayer, so nothing restarts.
+    func setExternalDisplayHost(_ host: ExternalDisplayViewController?) {
+        guard isViewLoaded, host !== externalDisplayHost else { return }
+        externalDisplayHost?.onLayout = nil
+        externalDisplayHost = host
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.removeFromSuperlayer()
+        if let host {
+            host.loadViewIfNeeded()
+            host.view.layer.addSublayer(metalLayer)
+            host.onLayout = { [weak self] in self?.layoutMetalLayer() }
+        } else {
+            // Inline order: PiP display layer below, MPV layer on top (as in viewDidLoad).
+            view.layer.addSublayer(metalLayer)
+        }
+        CATransaction.commit()
+
+        // Never let PiP grab the video while it is shown on a monitor.
+        pictureInPictureController?.setAutomaticStartAllowed(host == nil)
+        lastAppliedDrawableSize = .zero
+        layoutMetalLayer()
+        updateExternalDisplayPlaceholder()
+        print("[MPV] Video output moved to \(host == nil ? "device screen" : "external display")")
+    }
+
+    private func updateExternalDisplayPlaceholder() {
+        if externalDisplayHost == nil {
+            externalDisplayPlaceholder?.removeFromSuperview()
+            externalDisplayPlaceholder = nil
+            return
+        }
+        guard externalDisplayPlaceholder == nil else { return }
+        let label = UILabel()
+        label.text = NSLocalizedString(
+            "player_external_display_active",
+            value: "Playing on external display",
+            comment: "Shown on the device while the video plays on a connected monitor"
+        )
+        label.textColor = .gray
+        label.font = .preferredFont(forTextStyle: .headline)
+        label.textAlignment = .center
+        label.numberOfLines = 0
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
+        ])
+        externalDisplayPlaceholder = label
     }
 
     func setPictureInPicturePlaceholderVisible(_ visible: Bool) {
@@ -519,10 +587,20 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     private func layoutMetalLayer() {
-        let bounds = CGRect(origin: .zero, size: externallyManagedViewSize ?? view.bounds.size)
-        guard bounds.width > 1, bounds.height > 1 else { return }
+        let inlineBounds = CGRect(origin: .zero, size: externallyManagedViewSize ?? view.bounds.size)
+        let bounds: CGRect
+        let scale: CGFloat
+        if let host = externalDisplayHost, host.isViewLoaded {
+            // Full external screen; mpv letterboxes/pillarboxes to keep the video's aspect ratio.
+            bounds = host.view.bounds
+            scale = host.screenScale
+            pictureInPictureController?.displayLayer.frame = inlineBounds
+        } else {
+            bounds = inlineBounds
+            scale = view.window?.windowScene?.screen.nativeScale ?? traitCollection.displayScale
+        }
+        guard bounds.width > 1, bounds.height > 1, scale > 0 else { return }
 
-        let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
         let drawableSize = CGSize(
             width: (bounds.width * scale).rounded(.toNearestOrAwayFromZero),
             height: (bounds.height * scale).rounded(.toNearestOrAwayFromZero)
@@ -533,7 +611,7 @@ final class MPVPlayerViewController: UIViewController {
         metalLayer.contentsScale = scale
         metalLayer.position = .zero
         metalLayer.bounds = CGRect(origin: .zero, size: bounds.size)
-        pictureInPictureController?.displayLayer.frame = bounds
+        pictureInPictureController?.displayLayer.frame = inlineBounds
         let drawableSizeChanged = drawableSize != lastAppliedDrawableSize
         if drawableSizeChanged {
             // mpv's moltenvk context polls drawableSize and resizes its swapchain.
@@ -631,6 +709,16 @@ final class MPVPlayerViewController: UIViewController {
 
     @objc private func enterBackground() {
         guard mpv != nil else { return }
+        // didEnterBackground only fires once every scene (including the external display) is
+        // backgrounded, e.g. the iPad was locked. While the monitor scene stays foreground the
+        // video keeps rendering and this is never called.
+        if externalDisplayHost != nil || ExternalDisplayCoordinator.shared.isDisplayConnected {
+            // Keep the playback session and audio (UIBackgroundModes=audio); only suspend the
+            // video track because iOS rejects GPU submissions from background apps.
+            backgroundedWithExternalDisplay = true
+            setStringProperty("vid", "no")
+            return
+        }
         if pictureInPictureController?.enteredBackground() == true { return }
         pauseBackgroundPlayback()
     }
@@ -646,6 +734,14 @@ final class MPVPlayerViewController: UIViewController {
 
     @objc private func enterForeground() {
         guard mpv != nil else { return }
+        if backgroundedWithExternalDisplay {
+            // Playback was never paused; keep the user's play/pause state (lock-screen controls).
+            backgroundedWithExternalDisplay = false
+            restoreBackgroundVideo()
+            lastAppliedDrawableSize = .zero
+            layoutMetalLayer()
+            return
+        }
         let wasInPictureInPicture = pictureInPictureController?.enteredForeground() == true
         if wasInPictureInPicture { return }
         restoreBackgroundVideo()
@@ -1080,6 +1176,8 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func destroyPlayer() {
+        ExternalDisplayCoordinator.shared.unregister(self)
+        backgroundedWithExternalDisplay = false
         pictureInPictureController?.invalidate()
         pictureInPictureController = nil
         NotificationCenter.default.removeObserver(self)

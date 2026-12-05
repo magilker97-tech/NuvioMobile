@@ -124,6 +124,12 @@ final class PlayerPictureInPictureController: NSObject,
         metalLayer.pictureInPictureSink = self
     }
 
+    /// Disabled while the video is shown on an external display, so leaving the app
+    /// does not hand the monitor's video to a PiP window on the device.
+    func setAutomaticStartAllowed(_ allowed: Bool) {
+        controller?.canStartPictureInPictureAutomaticallyFromInline = allowed
+    }
+
     deinit {
         if let sceneActivationObserver {
             NotificationCenter.default.removeObserver(sceneActivationObserver)

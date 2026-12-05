@@ -18,6 +18,24 @@ final class OrientationLockAppDelegate: NSObject, UIApplicationDelegate, UNUserN
 
     func application(
         _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        // Extended display: a monitor gets its own video-only window instead of mirroring.
+        if connectingSceneSession.role == .windowExternalDisplayNonInteractive {
+            let configuration = UISceneConfiguration(
+                name: "External Display",
+                sessionRole: connectingSceneSession.role
+            )
+            configuration.delegateClass = ExternalDisplaySceneDelegate.self
+            return configuration
+        }
+        // Main app scene: keep SwiftUI's default configuration.
+        return connectingSceneSession.configuration
+    }
+
+    func application(
+        _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
         OrientationLockCoordinator.shared.supportedOrientations
@@ -93,6 +111,7 @@ final class OrientationLockCoordinator {
             let preferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
             UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
+                .filter { $0.session.role == .windowApplication }
                 .forEach { scene in
                     scene.requestGeometryUpdate(preferences) { error in
                         print("[OrientationLockCoordinator] Geometry update failed: \(error.localizedDescription)")
@@ -116,7 +135,9 @@ final class OrientationLockCoordinator {
 
     private var preferredLandscapeOrientation: UIInterfaceOrientation {
         if let sceneOrientation = UIApplication.shared.connectedScenes
-            .compactMap({ ($0 as? UIWindowScene)?.interfaceOrientation })
+            .compactMap({ $0 as? UIWindowScene })
+            .filter({ $0.session.role == .windowApplication })
+            .map(\.interfaceOrientation)
             .first(where: \.isLandscape) {
             return sceneOrientation
         }
